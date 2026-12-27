@@ -18,7 +18,7 @@ import (
 // obligation. `demux` is the ONLY reader of the one UDP socket that carries all
 // thirty relay connections, and its hand-off to a session is NON-BLOCKING: a
 // slow consumer cannot stall it, so a slow WireGuard cannot make the kernel drop
-// on that socket. What a slow consumer CAN do is fill `rtpCh` (4096 packets per
+// on that socket. What a slow consumer CAN do is fill `rtpCh` (rtpQueueCap packets per
 // session) until this demux starts dropping — and THAT drop lands upstream of
 // `reorder.go`'s observation point, so it would look exactly like a packet lost
 // on the network.
@@ -33,7 +33,7 @@ import (
 // this same file: that one BLOCKS on a full queue instead of dropping. Do not
 // reason about one from the other.
 
-const rtpQueueCap = 4096
+const rtpQueueCap = 1024 // a VK allocation carries ~250 packets/s, and every session holds the whole queue from its start
 
 var (
 	rtpQueuePeak  atomic.Int64

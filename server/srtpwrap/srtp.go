@@ -35,6 +35,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -190,6 +191,7 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr) (net.
 		demuxCancel()
 		return nil, fmt.Errorf("srtpwrap: post-handshake setup: %w", err)
 	}
+	go wrap.watchPeer()
 	return wrap, nil
 }
 
@@ -207,11 +209,73 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]*serverSession
+	pending  []*serverSession // still shaking hands, the oldest first; at most maxPending
+	evicted  int              // how many gave way, told once a minute
+	toldAt   time.Time
 }
 
 type serverSession struct {
+	key    string
 	dtlsCh chan []byte
 	rtpCh  chan []byte
+	ctx    context.Context // the handshake's: cancelled when a newer one needs its place
+	cancel context.CancelFunc
+	wrap   *wrappedConn // nil until the handshake is done
+}
+
+// A session costs tens of KB from its first packet, and any address may send
+// one, so what nobody has proved yet is bounded: only the start of a DTLS
+// handshake opens a session, and beyond maxPending unfinished handshakes the
+// oldest gives way. A real handshake takes under a second; a stranger's stands
+// until it is pushed out or times out.
+const (
+	maxPending   = 512
+	dtlsQueueLen = 64
+)
+
+// isClientHello: a plaintext DTLS handshake record that begins a ClientHello.
+func isClientHello(b []byte) bool {
+	return len(b) > 13 && b[0] == 22 && b[1] == 0xfe && b[3] == 0 && b[4] == 0 && b[13] == 1
+}
+
+// isPlainAlert: an unencrypted alert. Behind a finished handshake it is
+// nobody's word: whoever knows the address could end the session with it.
+func isPlainAlert(b []byte) bool {
+	return len(b) > 4 && b[0] == 21 && b[3] == 0 && b[4] == 0
+}
+
+// open registers a session for key; s.mu is held.
+func (s *Server) open(key string) *serverSession {
+	if len(s.pending) >= maxPending {
+		old := s.pending[0]
+		s.forget(old)
+		old.cancel()
+		if s.evicted++; time.Since(s.toldAt) > time.Minute {
+			log.Printf("srtpwrap: over %d unfinished handshakes, the oldest give way (%d so far)", maxPending, s.evicted)
+			s.toldAt = time.Now()
+		}
+	}
+	sess := &serverSession{key: key, dtlsCh: make(chan []byte, dtlsQueueLen), rtpCh: make(chan []byte, rtpQueueCap)}
+	sess.ctx, sess.cancel = context.WithTimeout(context.Background(), HandshakeTimeout)
+	s.sessions[key] = sess
+	s.pending = append(s.pending, sess)
+	return sess
+}
+
+// settle takes sess off the unfinished; s.mu is held.
+func (s *Server) settle(sess *serverSession) {
+	if i := slices.Index(s.pending, sess); i >= 0 {
+		s.pending = slices.Delete(s.pending, i, i+1)
+	}
+}
+
+// forget drops sess, and only it: the address may have a successor by now.
+// s.mu is held.
+func (s *Server) forget(sess *serverSession) {
+	s.settle(sess)
+	if s.sessions[sess.key] == sess {
+		delete(s.sessions, sess.key)
+	}
 }
 
 // Listen opens the UDP socket and starts the demultiplexer goroutine.
@@ -257,13 +321,25 @@ func (s *Server) Accept(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-// Close stops the demux loop and closes the UDP socket.
+// Close says goodbye on every session, so that the clients re-dial at once
+// instead of finding out by silence, then closes the UDP socket.
 func (s *Server) Close() error {
 	select {
 	case <-s.closed:
 		return nil
 	default:
 		close(s.closed)
+	}
+	s.mu.Lock()
+	var live []*wrappedConn
+	for _, sess := range s.sessions {
+		if sess.wrap != nil {
+			live = append(live, sess.wrap)
+		}
+	}
+	s.mu.Unlock()
+	for _, w := range live {
+		_ = w.Close()
 	}
 	return s.raw.Close()
 }
@@ -288,15 +364,19 @@ func (s *Server) demux() {
 		s.mu.Lock()
 		sess, ok := s.sessions[key]
 		if !ok {
-			sess = &serverSession{
-				dtlsCh: make(chan []byte, 64),
-				rtpCh:  make(chan []byte, 4096),
+			if !isClientHello(buf[:n]) {
+				s.mu.Unlock()
+				continue
 			}
-			s.sessions[key] = sess
+			sess = s.open(key)
 			s.mu.Unlock()
 			go s.handshakeAndPublish(src, sess)
 		} else {
+			established := sess.wrap != nil
 			s.mu.Unlock()
+			if established && isPlainAlert(buf[:n]) {
+				continue
+			}
 		}
 		// pktPoolGet returns a pool-backed slice; pktPoolPut on consumer
 		// side (wrappedConn.Read after decrypt for RTP; packetConnAdapter
@@ -334,6 +414,12 @@ func (s *Server) demux() {
 
 func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 	t0 := time.Now()
+	defer sess.cancel()
+	drop := func() {
+		s.mu.Lock()
+		s.forget(sess)
+		s.mu.Unlock()
+	}
 	adapter := &packetConnAdapter{
 		raw:    s.raw,
 		ch:     sess.dtlsCh,
@@ -350,23 +436,19 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 	if err != nil {
 		log.Printf("srtpwrap: dtls.Server() failed for %s: %v", src, err)
 		_ = adapter.Close()
-		s.mu.Lock()
-		delete(s.sessions, src.String())
-		s.mu.Unlock()
+		drop()
 		return
 	}
 	// Explicit handshake — pion/dtls Server() returns before
 	// handshake runs (handshake is lazy on first Read/Write).
-	hsCtx, hsCancel := context.WithTimeout(context.Background(), HandshakeTimeout)
-	hsErr := dconn.HandshakeContext(hsCtx)
-	hsCancel()
+	hsErr := dconn.HandshakeContext(sess.ctx)
 	if hsErr != nil {
-		log.Printf("srtpwrap: handshake failed for %s after %s: %v", src, time.Since(t0).Round(time.Millisecond), hsErr)
+		if !errors.Is(sess.ctx.Err(), context.Canceled) { // pushed out: counted, not told one by one
+			log.Printf("srtpwrap: handshake failed for %s after %s: %v", src, time.Since(t0).Round(time.Millisecond), hsErr)
+		}
 		_ = dconn.Close()
 		_ = adapter.Close()
-		s.mu.Lock()
-		delete(s.sessions, src.String())
-		s.mu.Unlock()
+		drop()
 		return
 	}
 	wrap, err := newWrappedConn(s.raw, src, dconn, sess.rtpCh, false /*isClient*/, nil)
@@ -374,16 +456,20 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 		log.Printf("srtpwrap: newWrappedConn failed for %s: %v", src, err)
 		_ = dconn.Close()
 		_ = adapter.Close()
-		s.mu.Lock()
-		delete(s.sessions, src.String())
-		s.mu.Unlock()
+		drop()
 		return
 	}
-	wrap.onClose = func() {
-		s.mu.Lock()
-		delete(s.sessions, src.String())
-		s.mu.Unlock()
+	wrap.onClose = drop
+	s.mu.Lock()
+	registered := s.sessions[sess.key] == sess
+	s.settle(sess)
+	sess.wrap = wrap
+	s.mu.Unlock()
+	if !registered { // pushed out in the last instant: nothing would reach it
+		_ = wrap.Close()
+		return
 	}
+	go wrap.watchPeer()
 	log.Printf("srtpwrap: session %s ready (handshake %s)", src, time.Since(t0).Round(time.Millisecond))
 	select {
 	case s.out <- wrap:
@@ -691,6 +777,28 @@ func (c *wrappedConn) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	return len(b), nil
+}
+
+// watchPeer ends the connection when the peer says it is over (DTLS
+// close_notify). Nothing else reads the DTLS leg after the handshake, so the
+// goodbye went unheard and the other side found out by minutes of silence.
+func (c *wrappedConn) watchPeer() {
+	buf := make([]byte, 64)
+	for {
+		// Behind the handshake the leg carries no data: an answer other than
+		// the end is a stray record.
+		if _, err := c.dtlsConn.Read(buf); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, dtls.ErrConnClosed) || errors.Is(err, net.ErrClosed) {
+				_ = c.Close()
+				return
+			}
+			select {
+			case <-c.closed:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
 }
 
 func (c *wrappedConn) Close() error {
