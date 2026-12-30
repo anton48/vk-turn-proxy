@@ -1,10 +1,12 @@
 package srtpwrap
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -509,5 +511,149 @@ func TestTheFirstToAnswerOwnsTheAddress(t *testing.T) {
 	}
 	if s, k, p := srv.census(); s != 1 || k != 0 || p != 1 {
 		t.Fatalf("%d sessions, %d knocking, %d pending; want b pending alone", s, k, p)
+	}
+}
+
+// The same first hello again is answered with the cookie again — the very
+// datagram, so that an answer to either copy is good. pion says it once.
+func TestTheCookieIsSaidAgainToTheSameHello(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	hello := anotherHello(t)
+	var said [2][]byte
+	for i := range said {
+		hello[10] = byte(i) // the record's own sequence number, as a retransmission moves it
+		if _, err := uc.WriteTo(hello, srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 2048)
+		_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, _, err := uc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("hello %d of 2: nothing came back: %v", i+1, err)
+		}
+		said[i] = buf[:n]
+	}
+	if !isCookie(said[0]) || !bytes.Equal(said[0], said[1]) {
+		t.Fatalf("the answers to one hello sent twice: a cookie %v, the same datagram %v", isCookie(said[0]), bytes.Equal(said[0], said[1]))
+	}
+	if s, k, p := srv.census(); s != 1 || k != 1 || p != 0 {
+		t.Fatalf("one hello sent twice: %d sessions, %d knocking, %d pending; want one knock", s, k, p)
+	}
+}
+
+// loseFirst never hands its client the first datagram sent to it.
+type loseFirst struct {
+	net.PacketConn
+	n *atomic.Int64
+}
+
+func (c loseFirst) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, a, err := c.PacketConn.ReadFrom(b)
+		if err == nil && c.n.Add(1) == 1 {
+			continue
+		}
+		return n, a, err
+	}
+}
+
+// The cookie lost on its way costs the client its retransmission's second, not
+// the handshake.
+func TestALostCookieDoesNotLoseTheHandshake(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+	defer cancel()
+	client, err := Client(ctx, loseFirst{uc, new(atomic.Int64)}, srv.Addr())
+	if err != nil {
+		t.Fatalf("the client's handshake, the server's first datagram lost: %v", err)
+	}
+	server, err := srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	talk(t, client, server)
+}
+
+// A hello pion cannot read was sent no cookie, and is sent none when it comes
+// again.
+func TestNoCookieNothingSaidAgain(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	// The real hello goes last: its cookie comes back behind anything the two shapes were sent.
+	for _, b := range [][]byte{forgedHello(), forgedHello(), anotherHello(t)} {
+		if _, err := uc.WriteTo(b, srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 2048)
+	_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, _, err := uc.ReadFrom(buf)
+	if err != nil || !isCookie(buf[:n]) {
+		t.Fatalf("the first thing the server sent: %d bytes, a cookie %v, %v; want the real hello's cookie", n, isCookie(buf[:n]), err)
+	}
+	_ = uc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, _, err := uc.ReadFrom(buf); err == nil {
+		t.Fatalf("a second datagram from the server, %d bytes: something was said to a shape", n)
+	}
+}
+
+// cookies counts the cookie datagrams its client is sent.
+type cookies struct {
+	net.PacketConn
+	n *atomic.Int64
+}
+
+func (c cookies) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, a, err := c.PacketConn.ReadFrom(b)
+	if err == nil && isCookie(b[:n]) {
+		c.n.Add(1)
+	}
+	return n, a, err
+}
+
+// A handshake that loses nothing is sent its cookie once: the hello that brings
+// the cookie back is not a first hello, and nothing is said again to it.
+func TestACleanHandshakeHearsTheCookieOnce(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+	defer cancel()
+	heard := new(atomic.Int64)
+	client, err := Client(ctx, cookies{uc, heard}, srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Write([]byte("down")); err != nil { // behind anything the handshake had the server send
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1600)
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := client.Read(buf); err != nil || string(buf[:n]) != "down" {
+		t.Fatalf("the client read %q, %v", buf[:n], err)
+	}
+	if got := heard.Load(); got != 1 {
+		t.Fatalf("the client was sent %d cookie datagrams in a handshake that lost nothing; want 1", got)
 	}
 }

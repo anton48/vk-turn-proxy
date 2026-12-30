@@ -223,6 +223,7 @@ type Server struct {
 type serverSession struct {
 	key    string
 	knock  string // its name among the knocks: the address and its hello's random (s.mu)
+	cookie []byte // the datagram that took the cookie to the client, kept to be sent again (s.mu)
 	dtlsCh chan []byte
 	rtpCh  chan []byte     // nil until the cookie is answered: a knock has no queue (s.mu)
 	ctx    context.Context // the handshake's: cancelled when a newer one needs its place
@@ -270,6 +271,12 @@ func isPlainAlert(b []byte) bool {
 	return len(b) > 4 && b[0] == 21 && b[3] == 0 && b[4] == 0
 }
 
+// isCookie: a datagram of the server's own that begins with a plaintext
+// HelloVerifyRequest — pion's answer to a first hello, the cookie in it.
+func isCookie(b []byte) bool {
+	return len(b) > 13 && b[0] == 22 && b[3] == 0 && b[4] == 0 && b[13] == 3
+}
+
 // isServerHello: a datagram of the server's own that begins with a plaintext
 // ServerHello. pion sends one only to a client that has sent its cookie back.
 // helloOf names the handshake a ClientHello belongs to — its random, the same
@@ -307,6 +314,18 @@ func (s *Server) pushOut(old *serverSession) {
 			maxKnocking, maxPending, s.evicted)
 		s.toldAt = time.Now()
 	}
+}
+
+// keep remembers the datagram that takes sess's cookie to its client. pion
+// says the cookie once: a client that did not get it sends its first hello
+// again and again, pion has had that hello, and the handshake is lost with
+// one datagram. The demux sends the kept one again instead — the same cookie,
+// so an answer to either copy is good.
+func (s *Server) keep(sess *serverSession, b []byte) {
+	b = append([]byte(nil), b...) // the buffer is the library's
+	s.mu.Lock()
+	sess.cookie = b
+	s.mu.Unlock()
 }
 
 // prove: sess's client has sent the cookie back — seen as pion's answer to
@@ -462,11 +481,17 @@ func (s *Server) demux() {
 				s.mu.Unlock()
 				continue // not a hello, or the later hello of a handshake that is not here
 			}
+			var again []byte
 			if !ok {
 				sess = s.open(key, key+who)
 				go s.handshakeAndPublish(src, sess)
+			} else if first {
+				again = sess.cookie // its first hello once more: the cookie did not reach it
 			}
 			s.mu.Unlock()
+			if again != nil {
+				_, _ = s.raw.WriteTo(again, src)
+			}
 		} else {
 			established := sess.wrap != nil
 			rtpCh = sess.rtpCh
@@ -523,6 +548,7 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 		addr:   src,
 		closed: make(chan struct{}),
 	}
+	adapter.cookie = func(b []byte) { s.keep(sess, b) }
 	adapter.answered = func() { s.prove(sess, false) }
 	dconn, err := dtls.Server(adapter, src, &dtls.Config{
 		Certificates:         []tls.Certificate{s.cert},
@@ -603,7 +629,8 @@ type packetConnAdapter struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 
-	answered     func() // called once, when a ServerHello goes out; nil on a client's side
+	cookie       func([]byte) // called with every datagram that takes a cookie out
+	answered     func()       // called once, when a ServerHello goes out; nil on a client's side
 	answeredOnce sync.Once
 
 	mu    sync.Mutex
@@ -631,6 +658,9 @@ func (a *packetConnAdapter) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (a *packetConnAdapter) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if a.cookie != nil && isCookie(b) {
+		a.cookie(b)
+	}
 	if a.answered != nil && isServerHello(b) {
 		a.answeredOnce.Do(a.answered)
 	}
