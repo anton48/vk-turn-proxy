@@ -12,7 +12,7 @@ import (
 func (s *Server) census() (sessions, knocking, pending int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.sessions), len(s.knocking), len(s.pending)
+	return len(s.sessions) + len(s.knocks), len(s.knocking), len(s.pending)
 }
 
 func forgedHello() []byte {
@@ -172,7 +172,8 @@ func TestThePendingGiveWayAmongThemselves(t *testing.T) {
 	var all []*serverSession
 	for i := 0; i <= maxPending; i++ {
 		srv.mu.Lock()
-		sess := srv.open(fmt.Sprintf("192.0.2.1:%d", 10000+i))
+		addr := fmt.Sprintf("192.0.2.1:%d", 10000+i)
+		sess := srv.open(addr, addr+"-hello")
 		srv.mu.Unlock()
 		srv.prove(sess, false)
 		srv.prove(sess, false) // told twice: nothing more
@@ -191,7 +192,7 @@ func TestThePendingGiveWayAmongThemselves(t *testing.T) {
 	}
 	// A knock arriving now takes nobody's place among the pending.
 	srv.mu.Lock()
-	srv.open("192.0.2.2:1")
+	srv.open("192.0.2.2:1", "192.0.2.2:1-hello")
 	srv.mu.Unlock()
 	if _, k, p := srv.census(); k != 1 || p != maxPending {
 		t.Fatalf("a knock beside a full pending: %d knocking, %d pending", k, p)
@@ -220,7 +221,12 @@ func TestAKnockHasNoQueue(t *testing.T) {
 	}
 	time.Sleep(200 * time.Millisecond)
 	srv.mu.Lock()
-	sess := srv.sessions[c.LocalAddr().String()]
+	var sess *serverSession
+	for _, k := range srv.knocks {
+		if k.key == c.LocalAddr().String() {
+			sess = k
+		}
+	}
 	queue := sess != nil && sess.rtpCh != nil
 	srv.mu.Unlock()
 	peak, drops, _, _ := QueueStats()
@@ -254,5 +260,254 @@ func TestFailedHandshakesAreToldWithinABudget(t *testing.T) {
 	srv.unfinished.mu.Unlock()
 	if srv.unfinished.allow() {
 		t.Fatal("a closed server still tells of handshakes")
+	}
+}
+
+// firstDatagram keeps the first datagram a client sends, and sends nothing.
+type firstDatagram struct {
+	net.PacketConn
+	got chan []byte
+}
+
+func (c firstDatagram) WriteTo(b []byte, _ net.Addr) (int, error) {
+	select {
+	case c.got <- append([]byte(nil), b...):
+	default:
+	}
+	return len(b), nil
+}
+
+// anotherHello: the first hello of a real handshake that is nobody's here.
+func anotherHello(t *testing.T) []byte {
+	t.Helper()
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	c := firstDatagram{uc, make(chan []byte, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = Client(ctx, c, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+	}()
+	hello := <-c.got
+	cancel()
+	<-done
+	return hello
+}
+
+func talk(t *testing.T, client, server net.Conn) {
+	t.Helper()
+	if _, err := client.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1600)
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := server.Read(buf); err != nil || string(buf[:n]) != "hi" {
+		t.Fatalf("the server read %q, %v", buf[:n], err)
+	}
+}
+
+// A hello that is not the client's, come from the client's very address before
+// the client's own, costs the client nothing: it has a knock of its own, and
+// the client's hello another.
+func TestAStrangersHelloDoesNotSpoilTheAddress(t *testing.T) {
+	cases := []struct {
+		name     string
+		hello    func(*testing.T) []byte
+		answered bool
+	}{
+		{"a shape pion cannot read", func(*testing.T) []byte { return forgedHello() }, false},
+		{"another handshake's hello", anotherHello, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := listenLocal(t)
+			uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = uc.Close() })
+			if _, err := uc.WriteTo(c.hello(t), srv.Addr()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the stranger's knock", func() bool { _, k, _ := srv.census(); return k == 1 })
+			if c.answered {
+				// A hello pion can read is answered with a cookie, and that
+				// answer is the stranger's: it is taken off the socket here. A
+				// client that is handed it takes the cookie for its own, and
+				// that is past any server's mending.
+				_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if _, _, err := uc.ReadFrom(make([]byte, 2048)); err != nil {
+					t.Fatalf("the server's answer to the stranger's hello: %v", err)
+				}
+				_ = uc.SetReadDeadline(time.Time{})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+			defer cancel()
+			client, err := Client(ctx, uc, srv.Addr())
+			if err != nil {
+				t.Fatalf("the client's handshake on the address a stranger's hello came from: %v", err)
+			}
+			server, err := srv.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			talk(t, client, server)
+		})
+	}
+}
+
+// Hellos that are not the client's, come from its address while it has still
+// to send its cookie back: each first hello opens a knock beside the client's,
+// a later hello of a handshake that is not here opens nothing, and the client
+// finishes.
+func TestAHelloBesideTheClientsEndsNothing(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	g := &gate{PacketConn: uc, pass: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+	defer cancel()
+	type dialled struct {
+		c   net.Conn
+		err error
+	}
+	done := make(chan dialled, 1)
+	go func() {
+		c, err := Client(ctx, g, srv.Addr())
+		done <- dialled{c, err}
+	}()
+	waitFor(t, "the client has the cookie and tries to send it back", func() bool { return g.tried() >= 2 })
+
+	other := anotherHello(t)
+	later := append([]byte(nil), other...)
+	later[18], later[40] = 1, later[40]^0xff // a third handshake's, and not its first hello
+	for _, b := range [][]byte{later, forgedHello(), other} {
+		if _, err := uc.WriteTo(b, srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The real hello went last: once its knock is there, the demux has had all three.
+	waitFor(t, "the last hello's knock", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.knocks[uc.LocalAddr().String()+string(other[27:59])] != nil
+	})
+	if s, k, p := srv.census(); s != 3 || k != 3 || p != 0 {
+		t.Fatalf("a later hello and two first ones beside the client's: %d sessions, %d knocking, %d pending; want the client's knock and two more", s, k, p)
+	}
+
+	g.release()
+	d := <-done
+	if d.err != nil {
+		t.Fatalf("the client's handshake, strangers' hellos beside it: %v", d.err)
+	}
+	server, err := srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	talk(t, d.c, server)
+}
+
+// The same hello again — a client's retransmission — is the same knock's.
+func TestAHelloAgainIsTheSameKnock(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	hello := anotherHello(t)
+	again := append([]byte(nil), hello...)
+	again[10]++ // the record's own sequence number moves on; the handshake's bytes do not
+	shape := forgedHello()
+	for _, b := range [][]byte{hello, again, shape} {
+		if _, err := uc.WriteTo(b, srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The shape went last: once its knock is there, the demux has had the two before it.
+	waitFor(t, "the shape's knock", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.knocks[uc.LocalAddr().String()+string(shape[27:59])] != nil
+	})
+	if s, k, p := srv.census(); s != 2 || k != 2 || p != 0 {
+		t.Fatalf("a hello sent twice, then a shape: %d sessions, %d knocking, %d pending; want two knocks", s, k, p)
+	}
+}
+
+// Once a cookie has been answered from an address the address is that
+// handshake's: a stranger's hello from it opens nothing.
+func TestAnAnsweredAddressTakesNoKnock(t *testing.T) {
+	srv := listenLocal(t)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
+	g := &gate{PacketConn: uc, pass: 2}
+	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+	defer cancel()
+	type dialled struct {
+		c   net.Conn
+		err error
+	}
+	done := make(chan dialled, 1)
+	go func() {
+		c, err := Client(ctx, g, srv.Addr())
+		done <- dialled{c, err}
+	}()
+	waitFor(t, "the client among the pending", func() bool { _, k, p := srv.census(); return k == 0 && p == 1 })
+	for _, b := range [][]byte{forgedHello(), anotherHello(t)} {
+		if _, err := uc.WriteTo(b, srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.release()
+	d := <-done
+	if d.err != nil {
+		t.Fatalf("the client's handshake: %v", d.err)
+	}
+	server, err := srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	talk(t, d.c, server) // behind the strangers' hellos on the same socket: the demux has had them
+	if s, k, p := srv.census(); s != 1 || k != 0 || p != 0 {
+		t.Fatalf("two strangers' hellos from an answered address: %d sessions, %d knocking, %d pending; want the client's session alone", s, k, p)
+	}
+}
+
+// Two handshakes from one address: the first to answer its cookie has the
+// address, the other is ended.
+func TestTheFirstToAnswerOwnsTheAddress(t *testing.T) {
+	srv := listenLocal(t)
+	const addr = "192.0.2.3:7"
+	srv.mu.Lock()
+	a := srv.open(addr, addr+"-a")
+	b := srv.open(addr, addr+"-b")
+	srv.mu.Unlock()
+	t.Cleanup(func() {
+		a.cancel()
+		b.cancel()
+	})
+	srv.prove(b, false)
+	srv.prove(a, false)
+	srv.mu.Lock()
+	owner, knocks, queue := srv.sessions[addr], len(srv.knocks), a.rtpCh != nil
+	srv.mu.Unlock()
+	if owner != b || knocks != 0 || queue || a.ctx.Err() != context.Canceled || b.ctx.Err() != nil {
+		t.Fatalf("b answered first, then a: the owner is b %v, %d knocks left, a has a queue %v, a's handshake %v, b's %v",
+			owner == b, knocks, queue, a.ctx.Err(), b.ctx.Err())
+	}
+	if s, k, p := srv.census(); s != 1 || k != 0 || p != 1 {
+		t.Fatalf("%d sessions, %d knocking, %d pending; want b pending alone", s, k, p)
 	}
 }

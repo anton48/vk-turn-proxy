@@ -21,43 +21,18 @@ func listenLocal(t *testing.T) *Server {
 func (s *Server) counts() (sessions, unfinished int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.sessions), len(s.knocking) + len(s.pending)
-}
-
-// clientSocket: a socket the server holds no session for. The kernel hands a
-// closed socket's port out again, and the session a stranger's forged hello
-// opened from that port is deaf to a real hello until it runs out — the
-// server's behaviour, and not what these tests ask about.
-func clientSocket(t *testing.T, srv *Server) *net.UDPConn {
-	t.Helper()
-	var taken []*net.UDPConn
-	defer func() {
-		for _, c := range taken {
-			_ = c.Close()
-		}
-	}()
-	for {
-		uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv.mu.Lock()
-		_, held := srv.sessions[uc.LocalAddr().String()]
-		srv.mu.Unlock()
-		if !held {
-			t.Cleanup(func() { _ = uc.Close() })
-			return uc
-		}
-		taken = append(taken, uc)
-	}
+	return len(s.sessions) + len(s.knocks), len(s.knocking) + len(s.pending)
 }
 
 func connect(t *testing.T, srv *Server) (client, server net.Conn) {
 	t.Helper()
-	uc := clientSocket(t, srv)
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uc.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
 	defer cancel()
-	var err error
 	client, err = Client(ctx, uc, srv.Addr())
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
