@@ -209,15 +209,20 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]*serverSession
-	pending  []*serverSession // still shaking hands, the oldest first; at most maxPending
+	knocking []*serverSession // a handshake begun, the cookie not answered yet: the oldest first, at most maxKnocking
+	pending  []*serverSession // the cookie answered, still shaking hands: the oldest first, at most maxPending
 	evicted  int              // how many gave way, told once a minute
 	toldAt   time.Time
+	late     int           // handshakes that finished with no cookie answer seen going out
+	patience time.Duration // a handshake's whole time: HandshakeTimeout, shorter in a test
+
+	unfinished teller // failed handshakes: a few a minute told one by one, the rest counted
 }
 
 type serverSession struct {
 	key    string
 	dtlsCh chan []byte
-	rtpCh  chan []byte
+	rtpCh  chan []byte     // nil until the cookie is answered: a knock has no queue (s.mu)
 	ctx    context.Context // the handshake's: cancelled when a newer one needs its place
 	cancel context.CancelFunc
 	wrap   *wrappedConn // nil until the handshake is done
@@ -229,9 +234,20 @@ type serverSession struct {
 // oldest gives way. A real handshake takes under a second; a stranger's stands
 // until it is pushed out or times out.
 const (
-	maxPending   = 512
+	maxKnocking  = 1024 // the cookie not answered yet: a session with no queue each
+	maxPending   = 512  // the cookie answered, the handshake not finished
 	dtlsQueueLen = 64
 )
+
+// Two bounds, because a ClientHello costs its sender one packet and may name
+// any source address. The server answers it with a cookie (pion's
+// HelloVerifyRequest) that only the owner of that address can send back. Until
+// it comes back a session is KNOCKING: it has no packet queue, there are at most
+// maxKnocking of them, and the oldest gives way to a newcomer. With the cookie
+// answered it is PENDING — its address is its own — and no knock can take its
+// place: forged hellos cost a real client its handshake only if maxKnocking of
+// them arrive inside the one round trip the cookie takes, not inside the whole
+// handshake. The pending give way among themselves.
 
 // isClientHello: a plaintext DTLS handshake record that begins a ClientHello.
 func isClientHello(b []byte) bool {
@@ -244,26 +260,66 @@ func isPlainAlert(b []byte) bool {
 	return len(b) > 4 && b[0] == 21 && b[3] == 0 && b[4] == 0
 }
 
+// isServerHello: a datagram of the server's own that begins with a plaintext
+// ServerHello. pion sends one only to a client that has sent its cookie back.
+func isServerHello(b []byte) bool {
+	return len(b) > 13 && b[0] == 22 && b[3] == 0 && b[4] == 0 && b[13] == 2
+}
+
 // open registers a session for key; s.mu is held.
 func (s *Server) open(key string) *serverSession {
-	if len(s.pending) >= maxPending {
-		old := s.pending[0]
-		s.forget(old)
-		old.cancel()
-		if s.evicted++; time.Since(s.toldAt) > time.Minute {
-			log.Printf("srtpwrap: over %d unfinished handshakes, the oldest give way (%d so far)", maxPending, s.evicted)
-			s.toldAt = time.Now()
+	if len(s.knocking) >= maxKnocking {
+		s.pushOut(s.knocking[0])
+	}
+	sess := &serverSession{key: key, dtlsCh: make(chan []byte, dtlsQueueLen)}
+	sess.ctx, sess.cancel = context.WithTimeout(context.Background(), s.patience)
+	s.sessions[key] = sess
+	s.knocking = append(s.knocking, sess)
+	return sess
+}
+
+// pushOut ends old's handshake: a newer one needs its place. s.mu is held.
+func (s *Server) pushOut(old *serverSession) {
+	s.forget(old)
+	old.cancel()
+	if s.evicted++; time.Since(s.toldAt) > time.Minute {
+		log.Printf("srtp: unfinished handshakes at a bound (%d that have not answered the cookie, %d that have): the oldest gives way, %d so far",
+			maxKnocking, maxPending, s.evicted)
+		s.toldAt = time.Now()
+	}
+}
+
+// prove: sess's client has sent the cookie back — seen as pion's answer to
+// that, the ServerHello, going out — so the address is its own. It leaves the
+// knocking for the pending and gets the queue its packets will want. late says
+// the handshake finished with that answer never seen: the library's flights
+// are not what isServerHello knows, and until that is mended every client
+// stands among the knocks to the end of its handshake.
+func (s *Server) prove(sess *serverSession, late bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.Index(s.knocking, sess)
+	if i < 0 {
+		return // pending already, or pushed out
+	}
+	s.knocking = slices.Delete(s.knocking, i, i+1)
+	if late {
+		if s.late++; s.late == 1 {
+			log.Printf("srtp: a handshake finished and its cookie's answer was not seen going out: clients are not told from knocks before they finish")
 		}
 	}
-	sess := &serverSession{key: key, dtlsCh: make(chan []byte, dtlsQueueLen), rtpCh: make(chan []byte, rtpQueueCap)}
-	sess.ctx, sess.cancel = context.WithTimeout(context.Background(), HandshakeTimeout)
-	s.sessions[key] = sess
+	if len(s.pending) >= maxPending {
+		s.pushOut(s.pending[0])
+	}
+	sess.rtpCh = make(chan []byte, rtpQueueCap)
 	s.pending = append(s.pending, sess)
-	return sess
 }
 
 // settle takes sess off the unfinished; s.mu is held.
 func (s *Server) settle(sess *serverSession) {
+	if i := slices.Index(s.knocking, sess); i >= 0 {
+		s.knocking = slices.Delete(s.knocking, i, i+1)
+	}
 	if i := slices.Index(s.pending, sess); i >= 0 {
 		s.pending = slices.Delete(s.pending, i, i+1)
 	}
@@ -296,7 +352,9 @@ func Listen(addr *net.UDPAddr) (*Server, error) {
 		closed:   make(chan struct{}),
 		cert:     cert,
 		sessions: make(map[string]*serverSession),
+		patience: HandshakeTimeout,
 	}
+	s.unfinished = teller{every: time.Minute, budget: tellPerMinute, what: "handshakes that did not finish"}
 	go s.demux()
 	return s, nil
 }
@@ -330,6 +388,7 @@ func (s *Server) Close() error {
 	default:
 		close(s.closed)
 	}
+	s.unfinished.stop()
 	s.mu.Lock()
 	var live []*wrappedConn
 	for _, sess := range s.sessions {
@@ -361,6 +420,7 @@ func (s *Server) demux() {
 			continue
 		}
 		key := src.String()
+		var rtpCh chan []byte // the session's queue as s.mu showed it: nil while it knocks
 		s.mu.Lock()
 		sess, ok := s.sessions[key]
 		if !ok {
@@ -373,6 +433,7 @@ func (s *Server) demux() {
 			go s.handshakeAndPublish(src, sess)
 		} else {
 			established := sess.wrap != nil
+			rtpCh = sess.rtpCh
 			s.mu.Unlock()
 			if established && isPlainAlert(buf[:n]) {
 				continue
@@ -393,13 +454,17 @@ func (s *Server) demux() {
 				noteDTLSDrop(src)
 				pktPoolPut(pkt)
 			}
+		case IsRTP(pkt[0]) && rtpCh == nil:
+			// Before the cookie's answer there is no queue: nothing of a knock
+			// is kept, counted or told.
+			pktPoolPut(pkt)
 		case IsRTP(pkt[0]):
 			select {
-			case sess.rtpCh <- pkt:
+			case rtpCh <- pkt:
 				// Sampled here rather than on a timer: the depth that matters
 				// is the one an arriving packet finds, and a timer would mostly
 				// sample the quiet gaps between bursts.
-				noteRTPEnqueued(len(sess.rtpCh))
+				noteRTPEnqueued(len(rtpCh))
 			default:
 				noteRTPDrop(src)
 				pktPoolPut(pkt)
@@ -426,6 +491,7 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 		addr:   src,
 		closed: make(chan struct{}),
 	}
+	adapter.answered = func() { s.prove(sess, false) }
 	dconn, err := dtls.Server(adapter, src, &dtls.Config{
 		Certificates:         []tls.Certificate{s.cert},
 		ExtendedMasterSecret: dtls.RequireExtendedMasterSecret,
@@ -443,7 +509,10 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 	// handshake runs (handshake is lazy on first Read/Write).
 	hsErr := dconn.HandshakeContext(sess.ctx)
 	if hsErr != nil {
-		if !errors.Is(sess.ctx.Err(), context.Canceled) { // pushed out: counted, not told one by one
+		// Pushed out: counted, not told. Any other end: a few a minute are told
+		// one by one — the address is what a client's log is joined by — and
+		// the rest counted, for a stranger can make as many as it likes.
+		if !errors.Is(sess.ctx.Err(), context.Canceled) && s.unfinished.allow() {
 			log.Printf("srtpwrap: handshake failed for %s after %s: %v", src, time.Since(t0).Round(time.Millisecond), hsErr)
 		}
 		_ = dconn.Close()
@@ -451,7 +520,18 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 		drop()
 		return
 	}
-	wrap, err := newWrappedConn(s.raw, src, dconn, sess.rtpCh, false /*isClient*/, nil)
+	// The queue came with the cookie's answer; prove does nothing here unless
+	// that answer went unseen.
+	s.prove(sess, true)
+	s.mu.Lock()
+	rtpCh := sess.rtpCh
+	s.mu.Unlock()
+	if rtpCh == nil { // pushed out before it had one: nothing would reach it
+		_ = dconn.Close()
+		_ = adapter.Close()
+		return
+	}
+	wrap, err := newWrappedConn(s.raw, src, dconn, rtpCh, false /*isClient*/, nil)
 	if err != nil {
 		log.Printf("srtpwrap: newWrappedConn failed for %s: %v", src, err)
 		_ = dconn.Close()
@@ -491,6 +571,9 @@ type packetConnAdapter struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 
+	answered     func() // called once, when a ServerHello goes out; nil on a client's side
+	answeredOnce sync.Once
+
 	mu    sync.Mutex
 	dlExp time.Time
 	dlCh  chan struct{}
@@ -516,6 +599,9 @@ func (a *packetConnAdapter) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (a *packetConnAdapter) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if a.answered != nil && isServerHello(b) {
+		a.answeredOnce.Do(a.answered)
+	}
 	return a.raw.WriteTo(b, a.addr)
 }
 
