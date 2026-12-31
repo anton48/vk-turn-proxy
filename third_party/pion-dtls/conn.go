@@ -240,7 +240,7 @@ func createConn(
 	if seq := config.HelloVerifiedSequence; seq > 0 {
 		conn.fragmentBuffer.currentMessageSequenceNumber = uint16(seq) //nolint:gosec // G115
 		conn.state.handshakeSendSequence = seq
-		conn.state.localSequenceNumber = []uint64{uint64(seq)} //nolint:gosec // G115
+		conn.state.localSequenceNumber = []uint64{config.HelloVerifiedRecord}
 	}
 
 	return conn, nil

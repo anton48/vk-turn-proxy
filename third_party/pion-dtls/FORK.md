@@ -17,7 +17,7 @@ built on upstream's.
 
 | # | divergence | files |
 |---|---|---|
-| 1 | `Config.HelloVerifiedSequence`: a server's handshake may begin at the ClientHello that brings a cookie back — the caller has exchanged the cookie itself, without state | `config.go`, `handshaker.go`, `conn.go`, `flight0handler.go` |
+| 1 | `Config.HelloVerifiedSequence`: a server's handshake may begin at the ClientHello that brings a cookie back — the caller has exchanged the cookie itself, without state; `Config.HelloVerifiedRecord` names the record that hello came in | `config.go`, `handshaker.go`, `conn.go`, `flight0handler.go` |
 
 Why: pion's server makes its cookie at random and keeps it in the connection,
 so a connection has to exist before the first ClientHello is answered — and a
@@ -33,17 +33,20 @@ records from 0, and has no hook for the cookie.
 
 With `HelloVerifiedSequence` set to N > 0 on a server: the reassembly and
 `flight0Parse` begin at message sequence N, no HelloVerifyRequest is sent
-(as with `InsecureSkipVerifyHello`), and the server's handshake messages and
-its epoch-0 records are numbered from N — what a client expects behind N
-cookie exchanges. On the wire nothing differs from upstream's own cookie
-exchange: cookie at message 0 in record 0, ServerHello at message 1 in
-record 1. With the field at zero the code is upstream's.
+(as with `InsecureSkipVerifyHello`), and the server's handshake messages are
+numbered from N — what a client expects behind N cookie exchanges. Its
+epoch-0 records are numbered from `HelloVerifiedRecord`, the record number of
+that hello: RFC 6347 4.2.1 has the first ServerHello take it, so that answers
+given without state never share a number (upstream counts its own records,
+which an exchange without state cannot). In a handshake that loses nothing the
+wire is upstream's: cookie at message 0 in record 0, ServerHello at message 1
+in record 1. With `HelloVerifiedSequence` at zero the code is upstream's.
 
-Re-apply recipe (after an upstream bump): add the field to `Config`
+Re-apply recipe (after an upstream bump): add the two fields to `Config`
 (`config.go`) and its twin to `handshakeConfig` (`handshaker.go`); in
 `createConn` (`conn.go`) hand it over and, behind `conn.setLocalEpoch(0)`, set
-`fragmentBuffer.currentMessageSequenceNumber`, `state.handshakeSendSequence`
-and `state.localSequenceNumber` from it for a server; in `flight0Parse`
+`fragmentBuffer.currentMessageSequenceNumber` and `state.handshakeSendSequence`
+from it and `state.localSequenceNumber` from `HelloVerifiedRecord`; in `flight0Parse`
 (`flight0handler.go`) pull the first hello at that sequence and go to flight 4
 when it is set. Then regenerate `FORK.patch`:
 

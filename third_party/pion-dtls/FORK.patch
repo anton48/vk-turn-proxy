@@ -1,19 +1,26 @@
 === config.go ===
-@@ -177,6 +177,14 @@
- 	// skip hello verify phase and receive ServerHello after initial ClientHello.
+@@ -178,6 +178,21 @@
  	// This have implication on DoS attack resistance.
  	InsecureSkipVerifyHello bool
-+
+ 
 +	// HelloVerifiedSequence, when above zero on a server, says that the caller
 +	// has exchanged cookies with the client itself, without state (RFC 6347,
 +	// 4.2.1), and that the ClientHello it hands on carries this message
 +	// sequence number: no HelloVerifyRequest is sent, and the handshake's
-+	// messages and its epoch-0 records are numbered from there, as the client
-+	// expects behind that many cookie exchanges.
++	// messages are numbered from there, as the client expects behind that
++	// many cookie exchanges.
 +	HelloVerifiedSequence int
- 
++
++	// HelloVerifiedRecord is the record sequence number that ClientHello came
++	// in: the server's first answer takes it (RFC 6347, 4.2.1 — "the server
++	// MUST use the record sequence number in the ClientHello as the record
++	// sequence number in its initial ServerHello") and its records count on
++	// from there. Read only where HelloVerifiedSequence is above zero.
++	HelloVerifiedRecord uint64
++
  	// ConnectionIDGenerator generates connection identifiers that should be
  	// sent by the remote party if it supports the DTLS Connection Identifier
+ 	// extension, as determined during the handshake. Generated connection
 
 === conn.go ===
 @@ -197,6 +197,7 @@
@@ -31,7 +38,7 @@
 +	if seq := config.HelloVerifiedSequence; seq > 0 {
 +		conn.fragmentBuffer.currentMessageSequenceNumber = uint16(seq) //nolint:gosec // G115
 +		conn.state.handshakeSendSequence = seq
-+		conn.state.localSequenceNumber = []uint64{uint64(seq)} //nolint:gosec // G115
++		conn.state.localSequenceNumber = []uint64{config.HelloVerifiedRecord}
 +	}
 +
  	return conn, nil

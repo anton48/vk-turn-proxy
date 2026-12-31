@@ -182,9 +182,16 @@ type Config struct {
 	// has exchanged cookies with the client itself, without state (RFC 6347,
 	// 4.2.1), and that the ClientHello it hands on carries this message
 	// sequence number: no HelloVerifyRequest is sent, and the handshake's
-	// messages and its epoch-0 records are numbered from there, as the client
-	// expects behind that many cookie exchanges.
+	// messages are numbered from there, as the client expects behind that
+	// many cookie exchanges.
 	HelloVerifiedSequence int
+
+	// HelloVerifiedRecord is the record sequence number that ClientHello came
+	// in: the server's first answer takes it (RFC 6347, 4.2.1 — "the server
+	// MUST use the record sequence number in the ClientHello as the record
+	// sequence number in its initial ServerHello") and its records count on
+	// from there. Read only where HelloVerifiedSequence is above zero.
+	HelloVerifiedRecord uint64
 
 	// ConnectionIDGenerator generates connection identifiers that should be
 	// sent by the remote party if it supports the DTLS Connection Identifier

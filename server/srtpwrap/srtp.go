@@ -39,10 +39,12 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
+	"github.com/pion/dtls/v3/pkg/protocol/recordlayer"
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
 )
@@ -149,7 +151,8 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr) (net.
 	// kill the demux goroutine and drop every post-handshake RTP packet.
 	// Demux lifetime is bound to wrappedConn.Close (via stopDemux below).
 	demuxCtx, demuxCancel := context.WithCancel(context.Background())
-	go runDemuxFromPacketConn(demuxCtx, underlay, dtlsCh, rtpCh)
+	var established atomic.Bool // the handshake is done: the demux hears no plain record but a handshake message from here
+	go runDemuxFromPacketConn(demuxCtx, underlay, dtlsCh, rtpCh, &established)
 
 	adapter := &packetConnAdapter{
 		raw:    underlay,
@@ -186,6 +189,7 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr) (net.
 		return nil, fmt.Errorf("srtpwrap: dtls client handshake: %w", hsErr)
 	}
 
+	established.Store(true)
 	wrap, err := newWrappedConn(underlay, remote, dconn, rtpCh, true /*isClient*/, demuxCancel)
 	if err != nil {
 		_ = dconn.Close()
@@ -223,7 +227,8 @@ type Server struct {
 
 type serverSession struct {
 	key    string
-	seq    int // the message sequence number of the hello that brought the cookie back: pion begins there
+	seq    int    // the message sequence number of the hello that brought the cookie back: pion begins there
+	rec    uint64 // …and the number of the record it came in: the server's first answer takes it
 	dtlsCh chan []byte
 	rtpCh  chan []byte
 	ctx    context.Context // the handshake's: cancelled when a newer one needs its place
@@ -247,7 +252,13 @@ const (
 	maxPending   = 512
 	dtlsQueueLen = 64
 
-	// The cookies' key turns over this often and the one before it is still
+	// Media that comes before the handshake is done has no reader yet. A real
+	// client's first packets can overtake the publishing of its session by a
+	// moment, no more; a whole queue for each unfinished handshake was a
+	// gigabyte for anybody with a cookie (maxPending x rtpQueueCap x 2048).
+	earlyRTP = 32
+
+	// The cookies' key turns over on this beat and the one before it is still
 	// taken: a cookie is good for one to two of these, and a handshake's
 	// cookie comes back inside a second or two.
 	cookieKeyLife = time.Minute
@@ -258,10 +269,33 @@ func isClientHello(b []byte) bool {
 	return len(b) > 13 && b[0] == 22 && b[1] == 0xfe && b[3] == 0 && b[4] == 0 && b[13] == 1
 }
 
-// isPlainAlert: an unencrypted alert. Behind a finished handshake it is
-// nobody's word: whoever knows the address could end the session with it.
-func isPlainAlert(b []byte) bool {
-	return len(b) > 4 && b[0] == 21 && b[3] == 0 && b[4] == 0
+// afterHandshake returns what of a datagram is heard on the DTLS leg once the
+// handshake is done; b is compacted in place. An unencrypted record is
+// nobody's word then — whoever knows the address could send it — and pion acts
+// on more of them than alerts: a plain alert ends the connection, and plain
+// application data, a change-cipher-spec with a wrong body or a record of an
+// unknown type make it send the PEER a fatal alert of its own. So of epoch 0
+// only handshake messages stay (a flight sent again is answered by them), and
+// every record is looked at, not the datagram's first: pion takes a datagram
+// apart and hears each record by itself — the split here is pion's own
+// function. Encrypted records, the peer's goodbye among them, pass as they are.
+func afterHandshake(b []byte) []byte {
+	recs, err := recordlayer.UnpackDatagram(b)
+	if err != nil {
+		return nil // pion drops such a datagram whole
+	}
+	n, cut := 0, false
+	for _, r := range recs {
+		if r[3]|r[4] == 0 && r[0] != 22 {
+			cut = true
+			continue
+		}
+		if cut {
+			copy(b[n:], r)
+		}
+		n += len(r)
+	}
+	return b[:n]
 }
 
 // helloOf takes a ClientHello apart as far as the cookie exchange needs: its
@@ -269,16 +303,17 @@ func isPlainAlert(b []byte) bool {
 // cookie back 1 — and the cookie it carries. ok is false for anything else, a
 // hello in fragments or beside another record included: no client of ours
 // sends one.
-func helloOf(b []byte) (seq int, cookie []byte, ok bool) {
+func helloOf(b []byte) (seq int, rec uint64, cookie []byte, ok bool) {
 	if !isClientHello(b) || len(b) < 60 || int(b[11])<<8|int(b[12]) != len(b)-13 ||
 		b[19]|b[20]|b[21] != 0 || b[14] != b[22] || b[15] != b[23] || b[16] != b[24] {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 	at := 60 + int(b[59]) // the cookie's length byte, behind the session id
 	if at >= len(b) || at+1+int(b[at]) > len(b) {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
-	return int(b[17])<<8 | int(b[18]), b[at+1 : at+1+int(b[at])], true
+	rec = uint64(b[5])<<40 | uint64(b[6])<<32 | uint64(b[7])<<24 | uint64(b[8])<<16 | uint64(b[9])<<8 | uint64(b[10])
+	return int(b[17])<<8 | int(b[18]), rec, b[at+1 : at+1+int(b[at])], true
 }
 
 // cookieOf: the cookie of the address key under one key. Of the address alone:
@@ -291,10 +326,13 @@ func cookieOf(secret []byte, key string) []byte {
 	return m.Sum(nil)[:20]
 }
 
-// cookieDatagram: a HelloVerifyRequest as pion writes one — message and record
-// number 0, as every client of ours has always been sent.
-func cookieDatagram(cookie []byte) []byte {
-	b := []byte{22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 35, // a handshake record of 35 bytes: epoch 0, number 0
+// cookieDatagram: a HelloVerifyRequest for the hello in record number rec —
+// message number 0, and the record numbered as the hello it answers (RFC 6347,
+// 4.2.1: no state counts the answers, so the hello's number is what keeps two
+// of them apart). A client's first hello is record 0: what it has always been
+// sent.
+func cookieDatagram(cookie []byte, rec uint64) []byte {
+	b := []byte{22, 0xfe, 0xfd, 0, 0, byte(rec >> 40), byte(rec >> 32), byte(rec >> 24), byte(rec >> 16), byte(rec >> 8), byte(rec), 0, 35, // a handshake record of 35 bytes, epoch 0
 		3, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 23, // a whole HelloVerifyRequest of 23 bytes, message number 0
 		0xfe, 0xfd, 20} // DTLS 1.2, and a cookie of twenty bytes
 	return append(b, cookie...)
@@ -311,7 +349,10 @@ func (s *Server) cookies(key string, now time.Time) (cur, prev []byte) {
 
 // turnKeys makes a new key and keeps the last one as the one before — unless
 // that one is stale itself (nothing came for two lives): then both are new,
-// so that no cookie outlives two lives however quiet the listener was.
+// so that no cookie outlives two lives however quiet the listener was. A key
+// is turned when a hello comes, which may be late in its life: its turn is
+// stamped with the beat it was due on, not with that hello's moment, or the
+// one before it would be taken for up to a third life.
 func (s *Server) turnKeys(now time.Time, both bool) {
 	fresh := [2][]byte{make([]byte, 32), make([]byte, 32)}
 	for _, k := range fresh {
@@ -323,12 +364,15 @@ func (s *Server) turnKeys(now time.Time, both bool) {
 	if both {
 		s.keys[1] = fresh[1]
 	}
-	s.keys[0], s.keyAt = fresh[0], now
+	s.keys[0] = fresh[0]
+	if s.keyAt = s.keyAt.Add(cookieKeyLife); both {
+		s.keyAt = now
+	}
 }
 
-// open registers a session for the address key, whose hello numbered seq has
-// brought its cookie back; s.mu is held.
-func (s *Server) open(key string, seq int) *serverSession {
+// open registers a session for the address key, whose hello — message seq in
+// record rec — has brought its cookie back; s.mu is held.
+func (s *Server) open(key string, seq int, rec uint64) *serverSession {
 	if len(s.pending) >= maxPending {
 		old := s.pending[0]
 		s.forget(old)
@@ -338,7 +382,7 @@ func (s *Server) open(key string, seq int) *serverSession {
 			s.toldAt = time.Now()
 		}
 	}
-	sess := &serverSession{key: key, seq: seq, dtlsCh: make(chan []byte, dtlsQueueLen), rtpCh: make(chan []byte, rtpQueueCap)}
+	sess := &serverSession{key: key, seq: seq, rec: rec, dtlsCh: make(chan []byte, dtlsQueueLen), rtpCh: make(chan []byte, rtpQueueCap)}
 	sess.ctx, sess.cancel = context.WithTimeout(context.Background(), s.patience)
 	s.sessions[key] = sess
 	s.pending = append(s.pending, sess)
@@ -429,6 +473,8 @@ func (s *Server) Close() error {
 	for _, sess := range s.sessions {
 		if sess.wrap != nil {
 			live = append(live, sess.wrap)
+		} else {
+			sess.cancel() // an unfinished handshake: it would have stood on to its own end
 		}
 	}
 	s.mu.Unlock()
@@ -436,6 +482,18 @@ func (s *Server) Close() error {
 		_ = w.Close()
 	}
 	return s.raw.Close()
+}
+
+// shut: Close has begun. Asked under s.mu, which Close takes behind closing
+// s.closed — so a session registered or published under the lock is either
+// met by Close's walk or meets this.
+func (s *Server) shut() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) demux() {
@@ -456,11 +514,12 @@ func (s *Server) demux() {
 		}
 		key := src.String()
 		s.mu.Lock()
+		established := false
 		sess, ok := s.sessions[key]
 		if !ok {
 			// Nobody has brought a cookie back from this address: only a
 			// hello is heard from it, and nothing is kept for one.
-			seq, cookie, hello := helloOf(buf[:n])
+			seq, rec, cookie, hello := helloOf(buf[:n])
 			if !hello {
 				s.mu.Unlock()
 				continue
@@ -474,19 +533,29 @@ func (s *Server) demux() {
 				// a client in the middle of its handshake and be taken for
 				// another cookie exchange.
 				if seq == 0 {
-					_, _ = s.raw.WriteTo(cookieDatagram(cur), src)
+					_, _ = s.raw.WriteTo(cookieDatagram(cur, rec), src)
 				}
 				continue
 			}
-			sess = s.open(key, seq)
+			if s.shut() { // Close has begun: nothing new
+				s.mu.Unlock()
+				continue
+			}
+			sess = s.open(key, seq, rec)
 			s.mu.Unlock()
 			go s.handshakeAndPublish(src, sess)
 		} else {
-			established := sess.wrap != nil
+			established = sess.wrap != nil
 			s.mu.Unlock()
-			if established && isPlainAlert(buf[:n]) {
+		}
+		switch {
+		case established && IsDTLS(buf[0]):
+			if n = len(afterHandshake(buf[:n])); n == 0 {
 				continue
 			}
+		case !established && IsRTP(buf[0]) && len(sess.rtpCh) >= earlyRTP:
+			rtpQueueDrops.Add(1) // counted, not told: a line a packet is what a flood would write
+			continue
 		}
 		// pktPoolGet returns a pool-backed slice; pktPoolPut on consumer
 		// side (wrappedConn.Read after decrypt for RTP; packetConnAdapter
@@ -543,6 +612,7 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 			dtls.SRTP_AES128_CM_HMAC_SHA1_80,
 		},
 		HelloVerifiedSequence: sess.seq, // the demux has exchanged the cookie
+		HelloVerifiedRecord:   sess.rec,
 	})
 	if err != nil {
 		log.Printf("srtpwrap: dtls.Server() failed for %s: %v", src, err)
@@ -575,7 +645,7 @@ func (s *Server) handshakeAndPublish(src net.Addr, sess *serverSession) {
 	}
 	wrap.onClose = drop
 	s.mu.Lock()
-	registered := s.sessions[sess.key] == sess
+	registered := s.sessions[sess.key] == sess && !s.shut()
 	s.settle(sess)
 	sess.wrap = wrap
 	s.mu.Unlock()
@@ -1017,7 +1087,7 @@ func (c *wrappedConn) fireDeadline() {
 
 // ─── client-side demux from a single-peer PacketConn ──────────────────────
 
-func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtpCh chan<- []byte) {
+func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtpCh chan<- []byte, established *atomic.Bool) {
 	// See iOS pkg/proxy/srtpwrap/srtp.go for the long story. tl;dr: the
 	// previous 500ms-polling pattern was a CPU-wakeup-budget killer on
 	// iOS Network Extension. Block on ReadFrom and use AfterFunc to set
@@ -1046,6 +1116,11 @@ func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtp
 		}
 		if n == 0 {
 			continue
+		}
+		if IsDTLS(buf[0]) && established.Load() {
+			if n = len(afterHandshake(buf[:n])); n == 0 {
+				continue
+			}
 		}
 		// pktPoolGet returns a pool-backed slice; pktPoolPut on
 		// wrappedConn.Read consumer side returns it after decrypt.

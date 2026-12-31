@@ -322,6 +322,38 @@ func TestTheCookiesKeyTurnsOver(t *testing.T) {
 	if ok, _, _ := opened(t, stands); !ok {
 		t.Fatal("behind one turn of the key and three hellos more a cookie opened nothing")
 	}
+	// A key turned late in its life — the hello that turns it came a second
+	// before the next beat — is the one before from that beat on, not for a
+	// life behind the late hello: the cookie is not taken half a life later.
+	late := func(srv *Server) {
+		age(srv, 2*cookieKeyLife-time.Second)
+		cookieFrom(t, socket(t), srv, aHello(t)) // a hello turns the key
+		age(srv, cookieKeyLife/2)
+	}
+	if ok, was, now := opened(t, late); ok || bytes.Equal(was, now) {
+		t.Fatalf("a cookie two and a half lives old, its key turned late: opened %v, the same cookie again %v", ok, bytes.Equal(was, now))
+	}
+	// A listener that was quiet for many lives is on its beat again with the
+	// first hello that comes: the next ones do not turn the key under it.
+	quietLong := func() bool {
+		srv := listenLocal(t)
+		age(srv, 5*cookieKeyLife)
+		uc := socket(t)
+		hello := aHello(t)
+		cookie := cookieFrom(t, uc, srv, hello)
+		for i := 0; i < 3; i++ {
+			cookieFrom(t, socket(t), srv, hello)
+		}
+		if _, err := uc.WriteTo(withCookie(hello, cookie, 1), srv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+		cookieFrom(t, socket(t), srv, hello) // a hello, last: answered behind it
+		s, _ := srv.census()
+		return s == 1
+	}
+	if !quietLong() {
+		t.Fatal("behind five quiet lives a cookie and three hellos more: the cookie opened nothing")
+	}
 	if ok, was, now := opened(t, func(srv *Server) { age(srv, 2*cookieKeyLife) }); ok || bytes.Equal(was, now) {
 		t.Fatalf("behind one turn of a listener quiet for two lives: the old cookie opened a session %v, the same cookie told %v", ok, bytes.Equal(was, now))
 	}
@@ -418,7 +450,7 @@ func TestThePendingGiveWayAmongThemselves(t *testing.T) {
 	var all []*serverSession
 	srv.mu.Lock()
 	for i := 0; i <= maxPending; i++ {
-		all = append(all, srv.open(fmt.Sprintf("192.0.2.1:%d", 10000+i), 1))
+		all = append(all, srv.open(fmt.Sprintf("192.0.2.1:%d", 10000+i), 1, 1))
 	}
 	srv.mu.Unlock()
 	t.Cleanup(func() {
