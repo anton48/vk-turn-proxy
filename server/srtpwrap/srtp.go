@@ -441,12 +441,18 @@ func Listen(addr *net.UDPAddr) (*Server, error) {
 // Addr returns the local UDP address.
 func (s *Server) Addr() net.Addr { return s.raw.LocalAddr() }
 
-// Accept blocks until a new session has finished its DTLS handshake.
+// Accept blocks until a new session has finished its DTLS handshake. Behind
+// Close it hands out nothing: a session that finished before and still waits
+// here has been closed by Close, and a select that finds both it and the
+// closed listener ready takes either.
 func (s *Server) Accept(ctx context.Context) (net.Conn, error) {
 	select {
 	case c, ok := <-s.out:
 		if !ok {
 			return nil, io.EOF
+		}
+		if s.shut() {
+			return nil, net.ErrClosed
 		}
 		return c, nil
 	case err := <-s.errCh:
@@ -484,9 +490,10 @@ func (s *Server) Close() error {
 	return s.raw.Close()
 }
 
-// shut: Close has begun. Asked under s.mu, which Close takes behind closing
-// s.closed — so a session registered or published under the lock is either
-// met by Close's walk or meets this.
+// shut: Close has begun. Whoever registers or publishes a session asks under
+// s.mu, which Close takes behind closing s.closed — so that session is either
+// met by Close's walk or meets this; Accept asks it of a session it has just
+// taken from the queue, which Close's walk has met or will.
 func (s *Server) shut() bool {
 	select {
 	case <-s.closed:

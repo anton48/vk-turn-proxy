@@ -266,6 +266,30 @@ func TestNothingBeginsBehindClose(t *testing.T) {
 	}
 }
 
+// Behind Close nothing is accepted either: the sessions that finished before
+// it and still wait in the listener's queue were closed by it, and Accept took
+// them or the closed listener by the select's chance — every other time.
+func TestNothingIsAcceptedBehindClose(t *testing.T) {
+	srv := listenLocal(t)
+	const n = 8 // a wrong Accept hands out each of them with one chance in two
+	ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
+	defer cancel()
+	for i := 0; i < n; i++ {
+		client, err := Client(ctx, socket(t), srv.Addr())
+		if err != nil {
+			t.Fatalf("the client's handshake: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+	}
+	waitFor(t, "the finished sessions waiting to be accepted", func() bool { return len(srv.out) == n })
+	_ = srv.Close()
+	for i := 0; i < n; i++ {
+		if c, err := srv.Accept(ctx); err != net.ErrClosed {
+			t.Fatalf("Accept %d behind Close: a connection %v, the error %v", i+1, c != nil, err)
+		}
+	}
+}
+
 // numbered notes the first record of every datagram a client's socket sends
 // and is sent, and may lose the first it is sent.
 type numbered struct {
