@@ -1245,14 +1245,19 @@ func (c *Conn) close(byUser bool) error {
 	cancelHandshakeReader := c.cancelHandshakeReader
 	c.closeLock.Unlock()
 
-	cancelHandshaker()
-	cancelHandshakeReader()
-
+	// The goodbye goes out BEFORE the reader is stopped (the fork's second
+	// divergence, FORK.md): a stopped reader closes the connection for its own
+	// part, the socket's wrapper refuses every write from then on, and the
+	// goodbye — its error discarded just below — was never sent when it lost
+	// that race.
 	if c.isHandshakeCompletedSuccessfully() && byUser {
 		// Discard error from notify() to return non-error on the first user call of Close()
 		// even if the underlying connection is already closed.
 		_ = c.notify(context.Background(), alert.Warning, alert.CloseNotify)
 	}
+
+	cancelHandshaker()
+	cancelHandshakeReader()
 
 	c.closeLock.Lock()
 	// Don't return ErrConnClosed at the first time of the call from user.

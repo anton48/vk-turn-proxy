@@ -13,11 +13,12 @@ repository's other modules — `ios/WireGuardBridge`, `tools/turn-relay` — hav
 `go.mod` files of their own, where the root's replace does not apply: they are
 built on upstream's.
 
-**ONE deliberate divergence**, guarded by `FORK.patch`:
+**TWO deliberate divergences**, guarded by `FORK.patch`:
 
 | # | divergence | files |
 |---|---|---|
 | 1 | `Config.HelloVerifiedSequence`: a server's handshake may begin at the ClientHello that brings a cookie back — the caller has exchanged the cookie itself, without state; `Config.HelloVerifiedRecord` names the record that hello came in | `config.go`, `handshaker.go`, `conn.go`, `flight0handler.go` |
+| 2 | `Close` writes its close_notify before it stops the connection's own reader | `conn.go` |
 
 Why: pion's server makes its cookie at random and keeps it in the connection,
 so a connection has to exist before the first ClientHello is answered — and a
@@ -42,13 +43,26 @@ which an exchange without state cannot). In a handshake that loses nothing the
 wire is upstream's: cookie at message 0 in record 0, ServerHello at message 1
 in record 1. With `HelloVerifiedSequence` at zero the code is upstream's.
 
+Why the second: `close` cancelled the handshaker and the reader first and
+wrote the close_notify after. A cancelled reader ends with `close(false)`,
+which closes the socket's wrapper (`netctx`), and the wrapper refuses every
+write from then on — so a goodbye that lost that race was refused, and its
+error is discarded by design. Measured on the SRTP listener, whose sessions
+end by that goodbye: 8 of 300 closes behind a quiet moment said nothing, and
+the peer waited out its own staleness instead (two minutes on our client).
+With the write ahead of the two cancels: 300 of 300. `server/srtpwrap`'s
+`TestTheGoodbyeIsWrittenBeforeItsReaderIsStopped` stages the race (a write
+parked in the socket holds the connection's lock while `Close` goes on).
+
 Re-apply recipe (after an upstream bump): add the two fields to `Config`
 (`config.go`) and its twin to `handshakeConfig` (`handshaker.go`); in
 `createConn` (`conn.go`) hand it over and, behind `conn.setLocalEpoch(0)`, set
 `fragmentBuffer.currentMessageSequenceNumber` and `state.handshakeSendSequence`
 from it and `state.localSequenceNumber` from `HelloVerifiedRecord`; in `flight0Parse`
 (`flight0handler.go`) pull the first hello at that sequence and go to flight 4
-when it is set. Then regenerate `FORK.patch`:
+when it is set. For the second divergence: in `close` (`conn.go`) move the
+close_notify block above `cancelHandshaker()` / `cancelHandshakeReader()`.
+Then regenerate `FORK.patch`:
 
     cd third_party/pion-dtls && UPDATE_FORK_PATCH=1 go test . -run TestForkDiverges
 
