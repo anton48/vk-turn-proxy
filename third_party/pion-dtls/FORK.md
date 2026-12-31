@@ -5,13 +5,34 @@ MIT inside our GPL-3 tree, like the other Pion sources).
 
 The whole module is vendored (every file, examples and tests included), and
 the ROOT `go.mod` replaces `github.com/pion/dtls/v3` with this tree: the
-server, `client/` and `pkg/proxy` are all built on it. That is unlike
+server — its SRTP listener, its legacy DTLS listener and its WRAP listener —
+`client/` and `pkg/proxy` are all built on it. That is unlike
 `third_party/pion-turn`, whose replace lives in `tools/turn-relay` alone and
-must never reach the server. This fork may: its divergence does nothing unless
-a caller sets the new field, and only `server/srtpwrap` sets it. The
-repository's other modules — `ios/WireGuardBridge`, `tools/turn-relay` — have
-`go.mod` files of their own, where the root's replace does not apply: they are
-built on upstream's.
+must never reach the server. What this fork changes for each of them:
+
+- The first divergence does nothing unless a caller sets its fields, and only
+  `server/srtpwrap` sets them.
+- The second applies to EVERY consumer: each `Close` of a connection whose
+  handshake is done writes its close_notify before the reader is stopped,
+  where upstream wrote it after and lost it about once in forty closes behind
+  a quiet moment. Measured in the legacy shape too (`dtls.Listen` over UDP,
+  the tunnel's data on the DTLS connection itself, 200 sessions closed 80 ms
+  behind their last packet): closed by the client, the server's `Read` saw the
+  end 198 times with upstream's order and 200 with this; closed by the server,
+  200 and 200. A connection whose handshake is not done says no goodbye, as
+  upstream. One thing differs besides: `Close` returns when the goodbye's
+  write returns, with the reader still running — upstream's stopped reader
+  had closed the underlying connection meanwhile, which freed a write blocked
+  in an underlay that `Close` unblocks (measured over one: upstream's `Close`
+  returns at once, this one not before the write). No consumer here has such
+  an underlay:
+  the three listeners write to a UDP socket, and `client/` and `pkg/proxy`
+  to an in-memory packet pipe with no limit (`connutil.AsyncPacketPipe`). A
+  new consumer whose underlay can block on a write is asked this first.
+
+The repository's other modules — `ios/WireGuardBridge`, `tools/turn-relay` —
+have `go.mod` files of their own, where the root's replace does not apply:
+they are built on upstream's.
 
 **TWO deliberate divergences**, guarded by `FORK.patch`:
 
@@ -41,7 +62,8 @@ that hello: RFC 6347 4.2.1 has the first ServerHello take it, so that answers
 given without state never share a number (upstream counts its own records,
 which an exchange without state cannot). In a handshake that loses nothing the
 wire is upstream's: cookie at message 0 in record 0, ServerHello at message 1
-in record 1. With `HelloVerifiedSequence` at zero the code is upstream's.
+in record 1. With `HelloVerifiedSequence` at zero this divergence changes
+nothing (the second one, below, does not ask).
 
 Why the second: `close` cancelled the handshaker and the reader first and
 wrote the close_notify after. A cancelled reader ends with `close(false)`,

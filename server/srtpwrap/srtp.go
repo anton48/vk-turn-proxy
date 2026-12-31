@@ -241,7 +241,7 @@ type serverSession struct {
 // answers it itself with a cookie (a HelloVerifyRequest; RFC 6347, 4.2.1) made
 // from the address under a key — a MAC, no state — and opens a session only for
 // a hello that brings the cookie back, which the owner of the address alone can
-// do. pion begins from that hello (HelloVerifiedSequence, the one divergence of
+// do. pion begins from that hello (HelloVerifiedSequence, the first divergence of
 // third_party/pion-dtls): its own cookie lives in a session, and a session a
 // hello is what a forged flood fills.
 //
