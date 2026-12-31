@@ -12,6 +12,11 @@
 #   3. tools/turn-relay — the relay itself, a module of its own (the fork's
 #      replace must never reach the server), its tests, and its builds for the
 #      stands and the release's targets;
+#   4. the vendored fork of pion/dtls (third_party/pion-dtls — a server's
+#      handshake may begin at the hello that brings a cookie back, for the
+#      SRTP listener's stateless cookie): THIS one the root module is built on,
+#      by the root go.mod's replace; its guard against pristine upstream and
+#      FORK.patch, and upstream's own tests of the package.
 #
 # Exit 0 and a PASS under every heading, or it did not pass. Moved here with
 # the tool from vk-turn-proxy-ios on 2026-11-07, where tools/test.sh ran the
@@ -75,6 +80,20 @@ relay_targets() {
 run "turn-relay — built for the release's targets and the stands" \
     relay_targets
 
+
+# The pion/dtls fork is what the ROOT module builds on. Its guard needs pristine
+# upstream in the module cache too, and FATALS without it.
+UPSTREAM_DTLS=github.com/pion/dtls/v3@v3.0.10
+echo
+echo "== fetching pristine $UPSTREAM_DTLS for the dtls fork's guard"
+if go mod download "$UPSTREAM_DTLS"; then
+    echo "   ok"
+else
+    echo "   FAIL: cannot fetch $UPSTREAM_DTLS — the dtls fork's guard cannot run" >&2
+    fail=1
+fi
+run "third_party/pion-dtls: the fork's guard, upstream's own tests" \
+    sh -c "cd third_party/pion-dtls && go test $goflags ."
 echo
 if [ "$fail" = 0 ]; then
     echo "ALL PASS"

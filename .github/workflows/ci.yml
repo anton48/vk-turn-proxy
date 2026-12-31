@@ -60,6 +60,14 @@ jobs:
           go mod download github.com/pion/turn/v5@v5.0.2
           (cd third_party/pion-turn && go test -count=1 -skip 'TestConnectRequest|TestServerVNet/AuthEventHandlerFailure' . ./internal/server/)
           (cd tools/turn-relay && go test -count=1 . && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o /dev/null .)
+
+      # third_party/pion-dtls is what the root module is built on (go.mod's
+      # replace) and a module of its own: its guard against pristine upstream,
+      # and upstream's own tests of the package the divergence is in.
+      - name: Test the dtls fork's guard and its package
+        run: |
+          go mod download github.com/pion/dtls/v3@v3.0.10
+          (cd third_party/pion-dtls && go test -count=1 .)
           
   build:
     name: Build binaries

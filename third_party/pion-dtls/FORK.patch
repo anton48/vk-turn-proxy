@@ -1,0 +1,70 @@
+=== config.go ===
+@@ -177,6 +177,14 @@
+ 	// skip hello verify phase and receive ServerHello after initial ClientHello.
+ 	// This have implication on DoS attack resistance.
+ 	InsecureSkipVerifyHello bool
++
++	// HelloVerifiedSequence, when above zero on a server, says that the caller
++	// has exchanged cookies with the client itself, without state (RFC 6347,
++	// 4.2.1), and that the ClientHello it hands on carries this message
++	// sequence number: no HelloVerifyRequest is sent, and the handshake's
++	// messages and its epoch-0 records are numbered from there, as the client
++	// expects behind that many cookie exchanges.
++	HelloVerifiedSequence int
+ 
+ 	// ConnectionIDGenerator generates connection identifiers that should be
+ 	// sent by the remote party if it supports the DTLS Connection Identifier
+
+=== conn.go ===
+@@ -197,6 +197,7 @@
+ 		localGetCertificate:           config.GetCertificate,
+ 		localGetClientCertificate:     config.GetClientCertificate,
+ 		insecureSkipHelloVerify:       config.InsecureSkipVerifyHello,
++		helloVerifiedSequence:         config.HelloVerifiedSequence,
+ 		connectionIDGenerator:         config.ConnectionIDGenerator,
+ 		helloRandomBytesGenerator:     config.HelloRandomBytesGenerator,
+ 		clientHelloMessageHook:        config.ClientHelloMessageHook,
+@@ -236,6 +237,12 @@
+ 	conn.setRemoteEpoch(0)
+ 	conn.setLocalEpoch(0)
+ 
++	if seq := config.HelloVerifiedSequence; seq > 0 {
++		conn.fragmentBuffer.currentMessageSequenceNumber = uint16(seq) //nolint:gosec // G115
++		conn.state.handshakeSendSequence = seq
++		conn.state.localSequenceNumber = []uint64{uint64(seq)} //nolint:gosec // G115
++	}
++
+ 	return conn, nil
+ }
+ 
+
+=== flight0handler.go ===
+@@ -26,7 +26,7 @@
+ 	cache *handshakeCache,
+ 	cfg *handshakeConfig,
+ ) (flightVal, *alert.Alert, error) {
+-	seq, msgs, ok := cache.fullPullMap(0, state.cipherSuite,
++	seq, msgs, ok := cache.fullPullMap(cfg.helloVerifiedSequence, state.cipherSuite,
+ 		handshakeCachePullRule{handshake.TypeClientHello, cfg.initialEpoch, true, false},
+ 	)
+ 	if !ok {
+@@ -123,7 +123,7 @@
+ 
+ 	nextFlight := flight2
+ 
+-	if cfg.insecureSkipHelloVerify {
++	if cfg.insecureSkipHelloVerify || cfg.helloVerifiedSequence > 0 {
+ 		nextFlight = flight4
+ 	}
+ 
+
+=== handshaker.go ===
+@@ -116,6 +116,7 @@
+ 	customCipherSuites           func() []CipherSuite
+ 	ellipticCurves               []elliptic.Curve
+ 	insecureSkipHelloVerify      bool
++	helloVerifiedSequence        int
+ 	connectionIDGenerator        func() []byte
+ 	helloRandomBytesGenerator    func() [handshake.RandomBytesLength]byte
+ 
+

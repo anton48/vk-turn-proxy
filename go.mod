@@ -28,3 +28,5 @@ require (
 	golang.org/x/sys v0.40.0 // indirect
 	golang.org/x/text v0.35.0 // indirect
 )
+
+replace github.com/pion/dtls/v3 => ./third_party/pion-dtls
