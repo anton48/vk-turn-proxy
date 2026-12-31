@@ -18,10 +18,10 @@ func listenLocal(t *testing.T) *Server {
 	return srv
 }
 
-func (s *Server) counts() (sessions, unfinished int) {
+func (s *Server) counts() (sessions, pending int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.sessions) + len(s.knocks), len(s.knocking) + len(s.pending)
+	return len(s.sessions), len(s.pending)
 }
 
 func connect(t *testing.T, srv *Server) (client, server net.Conn) {
@@ -60,8 +60,8 @@ func strangers(t *testing.T, srv *Server, n int, pkt []byte) {
 	time.Sleep(200 * time.Millisecond)
 }
 
-// Any address may send a packet: noise opens nothing, handshakes that are
-// begun and left are bounded, and a real client gets in past them.
+// Any address may send a packet: noise opens nothing, a hello that is begun
+// and left opens nothing either, and a real client gets in past them.
 func TestStrangersAreBounded(t *testing.T) {
 	srv := listenLocal(t)
 	for _, noise := range [][]byte{{0}, {22}, {0x80, 100, 0, 0}, bytes.Repeat([]byte{23}, 100)} {
@@ -72,9 +72,9 @@ func TestStrangersAreBounded(t *testing.T) {
 	}
 	hello := make([]byte, 60)
 	copy(hello, []byte{22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 47, 1})
-	strangers(t, srv, 2*maxKnocking, hello)
-	if n, p := srv.counts(); n > maxKnocking || p != n || n == 0 {
-		t.Fatalf("%d sessions, %d unfinished; the bound is %d", n, p, maxKnocking)
+	strangers(t, srv, 2*maxPending, hello)
+	if n, p := srv.counts(); n != 0 || p != 0 {
+		t.Fatalf("%d sessions, %d pending behind %d hellos begun and left; want none", n, p, 2*maxPending)
 	}
 	client, server := connect(t, srv)
 	if _, err := client.Write([]byte("hi")); err != nil {
@@ -93,7 +93,7 @@ func TestAnEstablishedSessionIsNotPushedOut(t *testing.T) {
 	client, server := connect(t, srv)
 	hello := make([]byte, 60)
 	copy(hello, []byte{22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 47, 1})
-	strangers(t, srv, maxKnocking+50, hello)
+	strangers(t, srv, maxPending+50, hello)
 	_, _ = client.Write([]byte("still here"))
 	buf := make([]byte, 1600)
 	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
